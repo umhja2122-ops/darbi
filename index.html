@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0d2b33">
+<title>دربي</title>
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cairo:wght@500;800&display=swap">
+<style>
+:root{--bg:#0d2b33;--card:#15414a;--text:#eef7f5;--mute:#9fc2c0;--go:#ffb627;--route:#0a9d8f}
+*{box-sizing:border-box;margin:0}
+body{font-family:Cairo,sans-serif;background:var(--bg);color:var(--text);height:100dvh;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+#map{flex:1;min-height:180px}
+section{padding:8px 12px}
+.speed{display:flex;align-items:baseline;gap:8px}
+#spd{font-size:64px;font-weight:800;line-height:1.1;color:var(--go);direction:ltr}
+#msg{margin-inline-start:auto;font-size:13px;color:var(--mute);max-width:52%}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;text-align:center}
+.grid div{font-size:12px;color:var(--mute)}
+.grid b{display:block;font-size:20px;color:var(--text);direction:ltr}
+.row{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+button,a.btn,input{font:inherit;font-size:14px;border:0;border-radius:10px;padding:9px;background:var(--card);color:var(--text);flex:1;text-align:center;text-decoration:none;min-width:0}
+#go{background:var(--go);color:#1b1400;font-weight:800;flex:2;font-size:18px}
+label{font-size:13px;color:var(--mute);display:flex;align-items:center;gap:6px}
+input{width:70px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<section>
+  <div class="speed"><span id="spd">0.0</span><span>كم/س</span><span id="msg">بانتظار إشارة GPS…</span></div>
+  <div class="grid">
+    <div>المسافة (كم)<b id="dist">0.00</b></div>
+    <div>وقت الحركة<b id="time">0:00</b></div>
+    <div>المعدل (كم/س)<b id="avg">0.0</b></div>
+    <div>أقصى سرعة<b id="max">0.0</b></div>
+    <div>السعرات التقريبية<b id="cal">0</b></div>
+    <div>الاتجاه<b id="head">—</b></div>
+  </div>
+  <div class="row"><button id="go">ابدأ الرحلة</button><button id="end">إنهاء وحفظ GPX</button></div>
+  <div class="row" id="routes"></div>
+  <div class="row"><button id="lab">المختبر</button><button id="home">البيت</button><button id="me">موقعي</button></div>
+  <div class="row"><a class="btn" id="gm" target="_blank">خرائط غوغل</a><a class="btn" id="wz" target="_blank">Waze</a><a class="btn" href="https://www.strava.com/upload/select" target="_blank">رفع إلى Strava</a></div>
+  <div class="row"><label>وزنك (كغم) <input id="kg" type="number" min="30" max="250"></label></div>
+</section>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
+const say=t=>$('msg').textContent=t;
+const map=L.map('map').setView([32.48,44.43],13);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
+let ride=load('ride',{d:0,t:0,max:0,cal:0,pts:[],done:false});
+let on=false,last=null,pos=null,me,dest,pin,lock,lines=[],follow=true;
+const trail=L.polyline(ride.pts.map(p=>[p[0],p[1]]),{color:'#e8890c',weight:4}).addTo(map);
+$('kg').value=load('kg',75);
+$('kg').onchange=e=>save('kg',+e.target.value);
+
+function show(v=0){
+  $('spd').textContent=(v*3.6).toFixed(1);
+  $('dist').textContent=(ride.d/1000).toFixed(2);
+  const s=Math.round(ride.t);
+  $('time').textContent=Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+  $('avg').textContent=(s?ride.d/ride.t*3.6:0).toFixed(1);
+  $('max').textContent=(ride.max*3.6).toFixed(1);
+  $('cal').textContent=Math.round(ride.cal);
+}
+function onPos({coords:c,timestamp:at}){
+  pos=[c.latitude,c.longitude];
+  if(!me){me=L.circleMarker(pos,{radius:8,color:'#fff',fillColor:'#1565ff',fillOpacity:1}).addTo(map);map.setView(pos,16)}
+  me.setLatLng(pos);
+  if(follow&&on)map.panTo(pos);
+  if(c.accuracy>30){say('إشارة ضعيفة (±'+Math.round(c.accuracy)+' م)');return show()}
+  say('دقة الموقع ±'+Math.round(c.accuracy)+' م');
+  let v=c.speed||0;
+  if(on){
+    if(last){
+      const dt=(at-last.at)/1000,m=map.distance(last.p,pos);
+      if(dt<1)return;
+      if(c.speed==null)v=m/dt;
+      if(dt<15&&m>2&&v>1&&v<22){
+        ride.d+=m;ride.t+=dt;ride.max=Math.max(ride.max,v);
+        const k=v*3.6,met=k<16?4:k<19?6.8:k<22?8:k<25?10:12;
+        ride.cal+=met*(+$('kg').value||75)*dt/3600;
+      }
+    }
+    last={p:pos,at};
+    ride.pts.push([...pos,c.altitude,at]);trail.addLatLng(pos);save('ride',ride);
+  }
+  show(v<1?0:v);
+}
+navigator.geolocation.watchPosition(onPos,e=>say(e.code===1?'اسمح للمتصفح بالوصول إلى الموقع':'تعذر تحديد الموقع، اخرج إلى مكان مفتوح'),{enableHighAccuracy:true,maximumAge:0});
+
+async function awake(){try{if(on)lock=await navigator.wakeLock.request('screen')}catch{}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)awake()});
+function setOn(x){on=x;last=null;$('go').textContent=x?'إيقاف مؤقت':'ابدأ الرحلة';x?awake():lock?.release();navigator.vibrate?.(80)}
+$('go').onclick=()=>{
+  if(!on&&ride.done){ride={d:0,t:0,max:0,cal:0,pts:[],done:false};trail.setLatLngs([]);show()}
+  follow=true;setOn(!on);
+};
+$('end').onclick=()=>{
+  if(ride.pts.length<2)return say('لا توجد رحلة مسجلة بعد');
+  setOn(false);ride.done=true;save('ride',ride);
+  const x=ride.pts.map(([a,o,e,t])=>`<trkpt lat="${a}" lon="${o}">${e!=null?`<ele>${e}</ele>`:''}<time>${new Date(t).toISOString()}</time></trkpt>`).join('');
+  const l=document.createElement('a');
+  l.href=URL.createObjectURL(new Blob([`<?xml version="1.0"?><gpx version="1.1" creator="Darbi" xmlns="http://www.topografix.com/GPX/1/1"><trk><type>cycling</type><trkseg>${x}</trkseg></trk></gpx>`],{type:'application/gpx+xml'}));
+  l.download='ride-'+new Date().toISOString().slice(0,10)+'.gpx';l.click();
+  say('حُفظ الملف، اضغط «رفع إلى Strava»');
+};
+
+async function go(to){
+  dest=to;follow=false;
+  pin?pin.setLatLng(to):pin=L.marker(to).addTo(map);
+  $('gm').href=`https://www.google.com/maps/dir/?api=1&destination=${to}&travelmode=bicycling`;
+  $('wz').href=`https://waze.com/ul?ll=${to}&navigate=yes`;
+  lines.forEach(l=>l.remove());lines=[];$('routes').innerHTML='';
+  if(!pos)return say('انتظر تحديد موقعك ثم اختر الوجهة');
+  try{
+    const r=await fetch(`https://routing.openstreetmap.de/routed-bike/route/v1/driving/${pos[1]},${pos[0]};${to[1]},${to[0]}?overview=full&geometries=geojson&alternatives=true`).then(r=>r.json());
+    const pick=i=>{lines.forEach((l,j)=>{l.setStyle({color:i===j?'#0a9d8f':'#8a9a9d',weight:i===j?7:4});[...$('routes').children][j].style.background=i===j?'var(--route)':''});lines[i].bringToFront();map.fitBounds(lines[i].getBounds())};
+    r.routes.forEach((q,i)=>{
+      lines.push(L.polyline(q.geometry.coordinates.map(p=>[p[1],p[0]])).addTo(map).on('click',()=>pick(i)));
+      const b=document.createElement('button');
+      b.textContent=`${i?'بديل':'المقترح'}: ${(q.distance/1000).toFixed(1)} كم، ${Math.round(q.duration/60)} د`;
+      b.onclick=()=>pick(i);$('routes').append(b);
+    });
+    pick(0);
+  }catch{say('تعذر حساب المسار، تحقق من الإنترنت')}
+}
+map.on('click',e=>go([+e.latlng.lat.toFixed(6),+e.latlng.lng.toFixed(6)]));
+map.on('dragstart',()=>follow=false);
+for(const k of ['lab','home']){
+  $(k).onclick=()=>{const p=load(k);if(p)return go(p);if(dest){save(k,dest);say('تم حفظ المكان')}else say('المس الخريطة لتحديد المكان ثم اضغط الزر')};
+  $(k).oncontextmenu=e=>{e.preventDefault();save(k,null);say('مُسح المكان المحفوظ')};
+}
+$('me').onclick=()=>{follow=true;if(pos)map.setView(pos,16)};
+addEventListener('deviceorientationabsolute',e=>{
+  if(e.alpha==null)return;
+  const h=(360-e.alpha)%360;
+  $('head').textContent=['N','NE','E','SE','S','SW','W','NW'][Math.round(h/45)%8]+' '+Math.round(h)+'°';
+});
+show();
+</script>
+</body>
+</html>
