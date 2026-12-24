@@ -1,0 +1,117 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v5
+        with: { gradle-version: '8.9' }
+      - name: Create Android project
+        run: |
+          mkdir -p a/app/src/main/{assets,java/io/darbi,res/drawable}
+          cp icon-512.png a/app/src/main/res/drawable/icon.png
+          sed 's|<head>|<head><script>if(window.Android)HTMLAnchorElement.prototype.click=function(){fetch(this.href).then(r=>r.text()).then(t=>Android.save(this.download,t))}</script>|' index.html > a/app/src/main/assets/index.html
+          cat > a/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > a/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'io.darbi'
+            compileSdk 34
+            defaultConfig { applicationId 'io.darbi'; minSdk 33; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > a/app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <application android:label="دربي" android:icon="@drawable/icon" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > a/app/src/main/java/io/darbi/MainActivity.java <<'EOF'
+          package io.darbi;
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+            static final String BASE = "https://appassets.androidplatform.net/";
+            WebView w;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              w = new WebView(this);
+              setContentView(w);
+              WebSettings s = w.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setUserAgentString(s.getUserAgentString() + " Darbi/1.0");
+              w.addJavascriptInterface(this, "Android");
+              w.setWebChromeClient(new WebChromeClient() {
+                @Override public void onGeolocationPermissionsShowPrompt(String o, GeolocationPermissions.Callback c) {
+                  c.invoke(o, true, false);
+                }
+              });
+              w.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (Exception e) {}
+                  return true;
+                }
+              });
+              requestPermissions(new String[]{"android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION"}, 1);
+            }
+
+            @Override public void onRequestPermissionsResult(int c, String[] p, int[] g) {
+              if (w.getUrl() != null) return;
+              try (InputStream in = getAssets().open("index.html")) {
+                w.loadDataWithBaseURL(BASE, new String(in.readAllBytes(), "UTF-8"), "text/html", "utf-8", null);
+              } catch (IOException e) { throw new RuntimeException(e); }
+            }
+
+            @JavascriptInterface public void save(String name, String text) {
+              ContentValues v = new ContentValues();
+              v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+              v.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+              Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+              String msg = "حُفظت الرحلة في مجلد التنزيلات";
+              try (OutputStream o = getContentResolver().openOutputStream(u)) {
+                o.write(text.getBytes("UTF-8"));
+              } catch (Exception e) { msg = "تعذر حفظ الملف"; }
+              String m = msg;
+              runOnUiThread(() -> Toast.makeText(this, m, Toast.LENGTH_LONG).show());
+            }
+          }
+          EOF
+      - name: Build
+        run: cd a && gradle assembleDebug --no-daemon && cp app/build/outputs/apk/debug/app-debug.apk ../darbi.apk
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" darbi.apk --title "Darbi ${{ github.run_number }}" --notes "APK"
